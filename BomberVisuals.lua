@@ -1,6 +1,27 @@
---made by danialfarooq
 
--- Services used for bomber selection and visuals
+-- Discord: Mavion (@mdanial_rb) | Roblox: danialfarooq
+--!strict
+
+--[[
+    BOMBER INTERACTION AND VISUAL FEEDBACK CONTROLLER
+
+    This LocalScript manages bomber selection, range visualization,
+    hover highlighting, idle animations, and cross-platform input.
+
+    ARCHITECTURE:
+    1. Targeting resolves raycast hits into tagged bomber models.
+    2. State management maintains one selected bomber and one hovered bomber.
+    3. Visual management owns range markers and hover highlights.
+    4. Input management translates mouse, touch, and gamepad input.
+    5. Lifecycle management releases connections and temporary instances.
+
+    The controller is client-side because all its responsibilities are
+    presentation and local interaction. Gameplay-critical placement,
+    ownership, and damage validation must remain server-authoritative.
+]]
+
+--// Services
+
 local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedFirst = game:GetService("ReplicatedFirst")
@@ -8,618 +29,945 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 
--- Local player and shared bomber assets
+--// Player and asset references
+
 local Player = Players.LocalPlayer
 
 local Modules = ReplicatedStorage:WaitForChild("Module")
 local Libraries = Modules:WaitForChild("Libraries")
+
 local bomberData = require(Libraries:WaitForChild("Bombers"))
 
 local Assets = ReplicatedFirst:WaitForChild("Assets")
-local RangeMarker = Assets:WaitForChild("RangeMarker")
+local RangeMarkerTemplate = Assets:WaitForChild("RangeMarker")
 local Animations = Assets:WaitForChild("Animations")
 
-local angles = CFrame.fromEulerAnglesXYZ
+--// Type definitions
 
--- Keep track of effects and connections so they can be cleaned up later
-local Connections = {}
-local DestroyConnections = {}
-local Visuals = {}
-local ActiveTweens = {}
-local Highlights = {}
-local HighlightTweens = {}
-local Initialized = {}
+type BomberData = {
+    Range: number,
+}
 
--- Only one bomber should have its range shown at a time
-local ActiveRangeBomber: Model? = nil
-local HoveredBomber: Model? = nil
-local UsingGamepad = false
+type RangeAnimation = {
+    Marker: BasePart,
+    TargetSize: Vector3,
+    OvershootSize: Vector3,
+    ReachedOvershoot: boolean,
+    Decal: Decal?,
+}
 
--- Ignore the player when checking what the mouse is pointing at
-local RayParams = RaycastParams.new()
-RayParams.FilterType = Enum.RaycastFilterType.Exclude
-RayParams.IgnoreWater = true
+type BomberRegistry = {
+    Connections: {[string]: RBXScriptConnection},
+    RangeMarker: BasePart?,
+    Highlight: Highlight?,
+    HighlightTween: Tween?,
+    IdleTrack: AnimationTrack?,
+}
+
+--// Configuration
+
+local MAX_RAY_DISTANCE = 1000
+local GAMEPAD_UPDATE_RATE = 1 / 30
+
+local RANGE_ANIMATION_SPEED = 18
+local RANGE_ROTATION_SPEED = 6
+
+local RANGE_OVERSHOOT_MULTIPLIER = 1.08
+local RANGE_OVERSHOOT_THRESHOLD = 0.1
+local RANGE_SETTLE_THRESHOLD = 0.05
 
 local HIGHLIGHT_IN_TIME = 0.12
 local HIGHLIGHT_OUT_TIME = 0.1
 
-local function updateRaycastFilter() -- Update the raycast filter when the character changes
-	local character = Player.Character
+local HIGHLIGHT_IN_INFO = TweenInfo.new(
+    HIGHLIGHT_IN_TIME,
+    Enum.EasingStyle.Quad,
+    Enum.EasingDirection.Out
+)
 
-	if character then
-		RayParams.FilterDescendantsInstances = {character}
-	else
-		RayParams.FilterDescendantsInstances = {}
-	end
+local HIGHLIGHT_OUT_INFO = TweenInfo.new(
+    HIGHLIGHT_OUT_TIME,
+    Enum.EasingStyle.Quad,
+    Enum.EasingDirection.In
+)
+
+--// Runtime state
+
+local ActiveRangeBomber: Model? = nil
+local HoveredBomber: Model? = nil
+
+local UsingGamepad = false
+local GamepadAccumulator = 0
+
+--// Object registries
+
+-- Each model receives one registry entry. Keeping its resources together
+-- makes lifecycle cleanup predictable and prevents parallel lookup tables
+-- from becoming inconsistent when a model is removed.
+local Registries: {[Model]: BomberRegistry} = {}
+
+-- Range animations share one RenderStepped connection instead of creating
+-- an independent frame connection for every visible bomber.
+local ActiveRangeAnimations: {[Model]: RangeAnimation} = {}
+
+--// Raycast configuration
+
+local RayParams = RaycastParams.new()
+
+RayParams.FilterType = Enum.RaycastFilterType.Exclude
+RayParams.IgnoreWater = true
+
+-- The local character must be excluded because its body parts can otherwise
+-- intercept selection rays before they reach the intended bomber.
+local function updateRaycastFilter(): ()
+    local Character = Player.Character
+
+    RayParams.FilterDescendantsInstances = if Character
+        then {Character}
+        else {}
 end
 
 updateRaycastFilter()
 
 Player.CharacterAdded:Connect(updateRaycastFilter)
 
-local function isTargetModel(model: Model?): boolean -- Check if this is a bomber or a placing model
-	if not model then
-		return false
-	end
+--// Target resolution
 
-	return model:HasTag("Bombers") or model:HasTag("Placing")
+local function isTargetModel(model: Model?): boolean
+    if not model then
+        return false
+    end
+
+    return CollectionService:HasTag(model, "Bombers")
+        or CollectionService:HasTag(model, "Placing")
 end
 
-local function getTargetModel(instance: Instance?): Model? -- Find the bomber model from the part we hit
-	local current = instance
+-- A raycast returns the exact BasePart it intersects, not necessarily the
+-- model that owns it. Walking upward allows nested visual models and
+-- individual body parts to resolve to their tagged gameplay model.
+local function getTargetModel(instance: Instance?): Model?
+    local current = instance
 
-	while current do
-		if current:IsA("Model") and isTargetModel(current) then
-			return current
-		end
+    while current do
+        if current:IsA("Model") and isTargetModel(current) then
+            return current
+        end
 
-		current = current.Parent
-	end
+        current = current.Parent
+    end
 
-	return nil
+    return nil
 end
 
-local function stopTween(inst: Model) -- Stop the range animation if it is still running
-	local connection = ActiveTweens[inst]
+--// Registry management
 
-	if connection then
-		connection:Disconnect()
-		ActiveTweens[inst] = nil
-	end
+local function getRegistry(model: Model): BomberRegistry?
+    return Registries[model]
 end
 
-local function removeVisual(inst: Model) -- Remove the range circle from this bomber
-	local marker = Visuals[inst]
+local function registerBomber(model: Model): BomberRegistry
+    local existing = Registries[model]
 
-	if not marker then
-		return
-	end
+    if existing then
+        return existing
+    end
 
-	stopTween(inst)
+    local registry: BomberRegistry = {
+        Connections = {},
+        RangeMarker = nil,
+        Highlight = nil,
+        HighlightTween = nil,
+        IdleTrack = nil,
+    }
 
-	Visuals[inst] = nil
-	marker:Destroy()
+    Registries[model] = registry
+
+    return registry
 end
 
-local function createVisual(inst: Model) -- Show and animate the bomber range circle
-	local primaryPart = inst.PrimaryPart
+--// Range visualization
 
-	if not primaryPart then
-		warn(inst.Name .. " has no PrimaryPart")
-		return
-	end
-
-	local data = bomberData[inst.Name]
-
-	if not data then
-		warn(inst.Name .. " has no data")
-		return
-	end
-
-	local marker = Visuals[inst]
-
-	if not marker then
-		marker = RangeMarker:Clone() -- Make a separate marker for this bomber
-
-		local baseCFrame =
-			CFrame.new(
-				primaryPart.Position
-				- Vector3.new(0, primaryPart.Size.Y / 2, 0)
-			)
-			* angles(
-				0,
-				math.rad(90),
-				math.rad(90)
-			)
-
-		marker.Size = Vector3.new(0.1, 0, 0)
-		marker.Parent = primaryPart
-		marker:PivotTo(baseCFrame)
-
-		-- Slowly rotate the decal while the marker exists
-		task.spawn(function()
-			while marker.Parent and marker:FindFirstChild("Decal") do
-				marker.Decal.Rotation += 0.1
-				task.wait()
-			end
-		end)
-
-		Visuals[inst] = marker
-	end
-
-	stopTween(inst)
-
-	local targetSize = Vector3.new(
-		0.1,
-		data.Range,
-		data.Range
-	)
-
-	-- Make the circle grow a little past its size before settling
-	local overshoot = Vector3.new(
-		0.1,
-		data.Range * 1.08,
-		data.Range * 1.08
-	)
-
-	local reachedOvershoot = false
-
-	ActiveTweens[inst] = RunService.RenderStepped:Connect(function(dt)
-		if not marker.Parent then
-			stopTween(inst)
-			Visuals[inst] = nil
-			return
-		end
-
-		local goal = reachedOvershoot and targetSize or overshoot
-
-		marker.Size = marker.Size:Lerp(
-			goal,
-			math.clamp(dt * 18, 0, 1)
-		)
-
-		if not reachedOvershoot then
-			if (marker.Size - overshoot).Magnitude < 0.1 then
-				reachedOvershoot = true
-			end
-		else
-			if (marker.Size - targetSize).Magnitude < 0.05 then
-				marker.Size = targetSize
-				stopTween(inst)
-			end
-		end
-	end)
+local function stopRangeAnimation(model: Model): ()
+    ActiveRangeAnimations[model] = nil
 end
 
-local function stopHighlightTween(inst: Model) -- Cancel any old hover tween
-	local tween = HighlightTweens[inst]
+local function removeVisual(model: Model): ()
+    local registry = getRegistry(model)
 
-	if tween then
-		tween:Cancel()
-		HighlightTweens[inst] = nil
-	end
+    stopRangeAnimation(model)
+
+    if not registry then
+        return
+    end
+
+    local marker = registry.RangeMarker
+
+    if not marker then
+        return
+    end
+
+    registry.RangeMarker = nil
+    marker:Destroy()
 end
 
-local function createHighlight(inst: Model) -- Fade in the outline when hovering
-	local highlight = Highlights[inst]
+local function createVisual(model: Model): ()
+    local primaryPart = model.PrimaryPart
 
-	if not highlight then
-		highlight = Instance.new("Highlight")
+    if not primaryPart then
+        warn(model.Name .. " has no PrimaryPart")
+        return
+    end
 
-		highlight.Name = "HoverHighlight"
-		highlight.Adornee = inst
-		highlight.DepthMode = Enum.HighlightDepthMode.Occluded
+    -- The data module is the single source of truth for bomber range.
+    -- Keeping range configuration outside this controller prevents visual
+    -- calculations from duplicating individual bomber balance values.
+    local data = bomberData[model.Name] :: BomberData?
 
-		highlight.FillTransparency = 1
-		highlight.OutlineTransparency = 1
+    if not data or typeof(data.Range) ~= "number" then
+        warn(model.Name .. " has missing or invalid range data")
+        return
+    end
 
-		highlight.Parent = inst
+    local registry = registerBomber(model)
+    local marker = registry.RangeMarker
 
-		Highlights[inst] = highlight
-	end
+    if not marker then
+        if not RangeMarkerTemplate:IsA("BasePart") then
+            warn("RangeMarker must be a BasePart")
+            return
+        end
 
-	stopHighlightTween(inst)
+        marker = RangeMarkerTemplate:Clone() :: BasePart
 
-	local tween = TweenService:Create(
-		highlight,
-		TweenInfo.new(
-			HIGHLIGHT_IN_TIME,
-			Enum.EasingStyle.Quad,
-			Enum.EasingDirection.Out
-		),
-		{
-			FillTransparency = 1,
-			OutlineTransparency = 0
-		}
-	)
+        -- The marker is parented to the primary part so it follows the
+        -- bomber automatically without requiring a separate position update.
+        local baseCFrame =
+            CFrame.new(
+                primaryPart.Position
+                - Vector3.new(0, primaryPart.Size.Y / 2, 0)
+            )
+            * CFrame.fromEulerAnglesXYZ(
+                0,
+                math.rad(90),
+                math.rad(90)
+            )
 
-	HighlightTweens[inst] = tween
+        marker.Size = Vector3.new(0.1, 0, 0)
+        marker.Parent = primaryPart
+        marker:PivotTo(baseCFrame)
 
-	tween.Completed:Connect(function()
-		if HighlightTweens[inst] == tween then
-			HighlightTweens[inst] = nil
-		end
-	end)
+        registry.RangeMarker = marker
+    end
 
-	tween:Play()
+    stopRangeAnimation(model)
+
+    local targetSize = Vector3.new(
+        0.1,
+        data.Range,
+        data.Range
+    )
+
+    -- A small overshoot creates a more readable appearance when a bomber
+    -- is selected. The animation settles at the actual configured range.
+    local overshootSize = Vector3.new(
+        0.1,
+        data.Range * RANGE_OVERSHOOT_MULTIPLIER,
+        data.Range * RANGE_OVERSHOOT_MULTIPLIER
+    )
+
+    local decalInstance = marker:FindFirstChild("Decal")
+    local decal = if decalInstance and decalInstance:IsA("Decal")
+        then decalInstance
+        else nil
+
+    ActiveRangeAnimations[model] = {
+        Marker = marker,
+        TargetSize = targetSize,
+        OvershootSize = overshootSize,
+        ReachedOvershoot = false,
+        Decal = decal,
+    }
 end
 
-local function removeHighlight(inst: Model) -- Fade out the outline when leaving
-	local highlight = Highlights[inst]
+--// Highlight management
 
-	if not highlight then
-		return
-	end
+local function stopHighlightTween(model: Model): ()
+    local registry = getRegistry(model)
 
-	stopHighlightTween(inst)
+    if not registry then
+        return
+    end
 
-	local tween = TweenService:Create(
-		highlight,
-		TweenInfo.new(
-			HIGHLIGHT_OUT_TIME,
-			Enum.EasingStyle.Quad,
-			Enum.EasingDirection.In
-		),
-		{
-			FillTransparency = 1,
-			OutlineTransparency = 1
-		}
-	)
+    local tween = registry.HighlightTween
 
-	HighlightTweens[inst] = tween
+    if not tween then
+        return
+    end
 
-	tween.Completed:Connect(function()
-		if Highlights[inst] ~= highlight then
-			return
-		end
-
-		Highlights[inst] = nil
-		HighlightTweens[inst] = nil
-
-		highlight:Destroy()
-	end)
-
-	tween:Play()
+    registry.HighlightTween = nil
+    tween:Cancel()
 end
 
-local function setHoveredBomber(model: Model?) -- Switch the hovered bomber without duplicate highlights
-	if HoveredBomber == model then
-		return
-	end
+local function destroyHighlight(model: Model): ()
+    local registry = getRegistry(model)
 
-	if HoveredBomber then
-		removeHighlight(HoveredBomber)
-	end
+    if not registry then
+        return
+    end
 
-	HoveredBomber = model
+    stopHighlightTween(model)
 
-	if HoveredBomber then
-		createHighlight(HoveredBomber)
-	end
+    local highlight = registry.Highlight
+
+    if not highlight then
+        return
+    end
+
+    registry.Highlight = nil
+    highlight:Destroy()
 end
 
-local function clearRange() -- Hide the currently selected range
-	local active = ActiveRangeBomber
+local function createHighlight(model: Model): ()
+    local registry = registerBomber(model)
+    local highlight = registry.Highlight
 
-	ActiveRangeBomber = nil
+    if not highlight then
+        highlight = Instance.new("Highlight")
 
-	if active and active.Parent then
-		active:SetAttribute("RangeHighlight", false)
-	end
+        highlight.Name = "HoverHighlight"
+        highlight.Adornee = model
+        highlight.DepthMode = Enum.HighlightDepthMode.Occluded
+
+        highlight.FillTransparency = 1
+        highlight.OutlineTransparency = 1
+
+        highlight.Parent = model
+
+        registry.Highlight = highlight
+    end
+
+    stopHighlightTween(model)
+
+    local tween = TweenService:Create(
+        highlight,
+        HIGHLIGHT_IN_INFO,
+        {
+            FillTransparency = 1,
+            OutlineTransparency = 0,
+        }
+    )
+
+    registry.HighlightTween = tween
+
+    -- Completion callbacks can run after another input event has started
+    -- a replacement tween. Identity checking prevents an older callback
+    -- from clearing the newer animation's registry entry.
+    tween.Completed:Connect(function()
+        if registry.HighlightTween ~= tween then
+            return
+        end
+
+        registry.HighlightTween = nil
+    end)
+
+    tween:Play()
 end
 
-local function setRange(model: Model?) -- Toggle the range on the selected bomber
-	if not model then
-		clearRange()
-		return
-	end
+local function removeHighlight(model: Model): ()
+    local registry = getRegistry(model)
 
-	if model:GetAttribute("Placing") then
-		return
-	end
+    if not registry then
+        return
+    end
 
-	if ActiveRangeBomber == model then
-		clearRange()
-		return
-	end
+    local highlight = registry.Highlight
 
-	local previous = ActiveRangeBomber
+    if not highlight then
+        return
+    end
 
-	ActiveRangeBomber = model
+    stopHighlightTween(model)
 
-	if previous and previous.Parent then
-		previous:SetAttribute("RangeHighlight", false)
-	end
+    local tween = TweenService:Create(
+        highlight,
+        HIGHLIGHT_OUT_INFO,
+        {
+            FillTransparency = 1,
+            OutlineTransparency = 1,
+        }
+    )
 
-	model:SetAttribute("RangeHighlight", true)
+    registry.HighlightTween = tween
+
+    tween.Completed:Connect(function()
+        if registry.HighlightTween ~= tween then
+            return
+        end
+
+        if registry.Highlight ~= highlight then
+            return
+        end
+
+        registry.HighlightTween = nil
+        registry.Highlight = nil
+
+        highlight:Destroy()
+    end)
+
+    tween:Play()
 end
 
-local function updateVisual(inst: Instance) -- Set up visuals and listeners for a bomber
-	if not inst:IsA("Model") then
-		return
-	end
+--// Selection state
 
-	if Initialized[inst] then
-		return
-	end
+local function setHoveredBomber(model: Model?): ()
+    if HoveredBomber == model then
+        return
+    end
 
-	Initialized[inst] = true -- Avoid setting up the same model twice
+    local previous = HoveredBomber
 
-	if inst:GetAttribute("RangeHighlight") then
-		if not ActiveRangeBomber then
-			ActiveRangeBomber = inst
-		else
-			inst:SetAttribute("RangeHighlight", false)
-		end
-	end
+    HoveredBomber = model
 
-	if inst:GetAttribute("RangeHighlight") then
-		createVisual(inst)
-	end
+    -- Update the state before playing effects so subsequent input events
+    -- immediately observe the new target rather than the previous one.
+    if previous then
+        removeHighlight(previous)
+    end
 
-	-- Play its idle animation if it has a humanoid
-	local visual = inst:FindFirstChild("Visual")
-
-	if visual and not inst:GetAttribute("Placing") then
-		local humanoid = visual:FindFirstChildOfClass("Humanoid")
-
-		if humanoid then
-			local animation = Animations:FindFirstChild(
-				inst.Name .. "Idle"
-			)
-
-			if animation and animation:IsA("Animation") then
-				local animator =
-					humanoid:FindFirstChildOfClass("Animator")
-
-				if not animator then
-					animator = Instance.new("Animator")
-					animator.Parent = humanoid
-				end
-
-				local track = animator:LoadAnimation(animation)
-				track:Play()
-			end
-		end
-	end
-
-	-- Update the range circle whenever its attribute changes
-	Connections[inst] =
-		inst:GetAttributeChangedSignal("RangeHighlight"):Connect(function()
-			if inst:GetAttribute("RangeHighlight") then
-				if ActiveRangeBomber ~= inst then
-					if ActiveRangeBomber then
-						ActiveRangeBomber:SetAttribute(
-							"RangeHighlight",
-							false
-						)
-					end
-
-					ActiveRangeBomber = inst
-				end
-
-				createVisual(inst)
-			else
-				if ActiveRangeBomber == inst then
-					ActiveRangeBomber = nil
-				end
-
-				removeVisual(inst)
-			end
-		end)
-
-	-- Clean everything up when this bomber is destroyed
-	DestroyConnections[inst] = inst.Destroying:Connect(function()
-		if HoveredBomber == inst then
-			HoveredBomber = nil
-		end
-
-		if ActiveRangeBomber == inst then
-			ActiveRangeBomber = nil
-		end
-
-		stopTween(inst)
-		stopHighlightTween(inst)
-		removeVisual(inst)
-		removeHighlight(inst)
-
-		local connection = Connections[inst]
-
-		if connection then
-			connection:Disconnect()
-			Connections[inst] = nil
-		end
-
-		local destroyConnection = DestroyConnections[inst]
-
-		if destroyConnection then
-			destroyConnection:Disconnect()
-			DestroyConnections[inst] = nil
-		end
-
-		Initialized[inst] = nil
-	end)
+    if model and model.Parent then
+        createHighlight(model)
+    end
 end
 
-local function raycastAtScreenPosition(screenPosition: Vector2): Model? -- Check which bomber is under the cursor
-	local camera = workspace.CurrentCamera
+local function clearRange(): ()
+    local previous = ActiveRangeBomber
 
-	if not camera then
-		return nil
-	end
+    ActiveRangeBomber = nil
 
-	local ray = camera:ViewportPointToRay(
-		screenPosition.X,
-		screenPosition.Y
-	)
+    if not previous or not previous.Parent then
+        return
+    end
 
-	local result = workspace:Raycast(
-		ray.Origin,
-		ray.Direction * 1000,
-		RayParams
-	)
-
-	if not result then
-		return nil
-	end
-
-	return getTargetModel(result.Instance)
+    previous:SetAttribute("RangeHighlight", false)
 end
 
-local function getCenterScreenPosition(): Vector2 -- Gamepad uses the middle of the screen
-	local camera = workspace.CurrentCamera
+local function setRange(model: Model?): ()
+    if not model then
+        clearRange()
+        return
+    end
 
-	if not camera then
-		return Vector2.zero
-	end
+    if not model.Parent or not isTargetModel(model) then
+        return
+    end
 
-	local viewportSize = camera.ViewportSize
+    if model:GetAttribute("Placing") then
+        return
+    end
 
-	return Vector2.new(
-		viewportSize.X * 0.5,
-		viewportSize.Y * 0.5
-	)
+    if ActiveRangeBomber == model then
+        clearRange()
+        return
+    end
+
+    local previous = ActiveRangeBomber
+
+    ActiveRangeBomber = model
+
+    -- Only one range can be selected at a time. The attribute is used as
+    -- the shared state signal so the visual controller also responds to
+    -- changes made by other existing gameplay systems.
+    if previous and previous.Parent then
+        previous:SetAttribute("RangeHighlight", false)
+    end
+
+    model:SetAttribute("RangeHighlight", true)
 end
 
--- Detect when the player switches between gamepad, mouse, and touch
+--// Animation management
+
+local function playIdleAnimation(model: Model): ()
+    if model:GetAttribute("Placing") then
+        return
+    end
+
+    local visual = model:FindFirstChild("Visual")
+
+    if not visual then
+        return
+    end
+
+    local humanoid = visual:FindFirstChildOfClass("Humanoid")
+
+    if not humanoid then
+        return
+    end
+
+    local animation = Animations:FindFirstChild(model.Name .. "Idle")
+
+    if not animation or not animation:IsA("Animation") then
+        return
+    end
+
+    local registry = registerBomber(model)
+
+    if registry.IdleTrack then
+        return
+    end
+
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = humanoid
+    end
+
+    local track = animator:LoadAnimation(animation)
+
+    registry.IdleTrack = track
+    track:Play()
+end
+
+local function stopIdleAnimation(model: Model): ()
+    local registry = getRegistry(model)
+
+    if not registry then
+        return
+    end
+
+    local track = registry.IdleTrack
+
+    if not track then
+        return
+    end
+
+    registry.IdleTrack = nil
+    track:Stop()
+    track:Destroy()
+end
+
+--// Lifecycle management
+
+local function cleanupBomber(model: Model, destroying: boolean?): ()
+    local registry = getRegistry(model)
+
+    if not registry then
+        return
+    end
+
+    -- Clear global references before destroying their resources. This
+    -- prevents future input events from interacting with a removed model.
+    if HoveredBomber == model then
+        HoveredBomber = nil
+    end
+
+    if ActiveRangeBomber == model then
+        ActiveRangeBomber = nil
+    end
+
+    stopRangeAnimation(model)
+    removeVisual(model)
+
+    if destroying then
+        destroyHighlight(model)
+    else
+        removeHighlight(model)
+    end
+
+    stopIdleAnimation(model)
+
+    -- Connections are disconnected from a single registry so adding a
+    -- future listener does not require another independent cleanup table.
+    for name, connection in registry.Connections do
+        connection:Disconnect()
+        registry.Connections[name] = nil
+    end
+
+    Registries[model] = nil
+end
+
+--// Bomber initialization
+
+local function updateVisual(instance: Instance): ()
+    if not instance:IsA("Model") then
+        return
+    end
+
+    if not isTargetModel(instance) then
+        return
+    end
+
+    local model = instance
+    local registry = registerBomber(model)
+
+    if registry.Connections.RangeChanged then
+        return
+    end
+
+    -- If multiple models already contain a selected attribute, the first
+    -- initialized model retains selection. This maintains the controller's
+    -- single-selection invariant without creating multiple range markers.
+    if model:GetAttribute("RangeHighlight") then
+        if not ActiveRangeBomber then
+            ActiveRangeBomber = model
+        else
+            model:SetAttribute("RangeHighlight", false)
+        end
+    end
+
+    if model:GetAttribute("RangeHighlight") then
+        createVisual(model)
+    end
+
+    playIdleAnimation(model)
+
+    -- AttributeChanged is the bridge between selection state and visual
+    -- state. This allows external systems to update the range without
+    -- directly calling this LocalScript's internal functions.
+    registry.Connections.RangeChanged =
+        model:GetAttributeChangedSignal("RangeHighlight"):Connect(function()
+            if not model.Parent then
+                return
+            end
+
+            if model:GetAttribute("RangeHighlight") then
+                if ActiveRangeBomber ~= model then
+                    local previous = ActiveRangeBomber
+
+                    ActiveRangeBomber = model
+
+                    if previous and previous.Parent then
+                        previous:SetAttribute("RangeHighlight", false)
+                    end
+                end
+
+                createVisual(model)
+                return
+            end
+
+            if ActiveRangeBomber == model then
+                ActiveRangeBomber = nil
+            end
+
+            removeVisual(model)
+        end)
+
+    -- Placing is a separate state from range selection. Listening for it
+    -- prevents temporary placement models from retaining idle animations
+    -- or being accidentally selected through a previously cached target.
+    registry.Connections.PlacingChanged =
+        model:GetAttributeChangedSignal("Placing"):Connect(function()
+            if model:GetAttribute("Placing") then
+                if ActiveRangeBomber == model then
+                    clearRange()
+                end
+
+                if HoveredBomber == model then
+                    setHoveredBomber(nil)
+                end
+
+                stopIdleAnimation(model)
+                return
+            end
+
+            playIdleAnimation(model)
+        end)
+
+    -- Destroying is handled separately from tag removal because destruction
+    -- requires immediate visual cleanup rather than a fade-out animation.
+    registry.Connections.Destroying = model.Destroying:Connect(function()
+        cleanupBomber(model, true)
+    end)
+end
+
+--// Tag lifecycle
+
+local function onBomberAdded(instance: Instance): ()
+    updateVisual(instance)
+end
+
+local function onBomberRemoved(instance: Instance): ()
+    if not instance:IsA("Model") then
+        return
+    end
+
+    -- A model can have both tags. Removing one must not unregister it while
+    -- the other still identifies it as a valid interaction target.
+    if isTargetModel(instance) then
+        return
+    end
+
+    cleanupBomber(instance, false)
+end
+
+--// Coordinate conversion and targeting
+
+local function getViewportPosition(screenPosition: Vector2): Vector2
+    local topLeftInset = GuiService:GetGuiInset()
+
+    -- GetMouseLocation and touch screen positions use screen coordinates,
+    -- while ViewportPointToRay expects viewport coordinates. Subtracting
+    -- the top-left inset keeps selection aligned beneath CoreGui.
+    return screenPosition - topLeftInset
+end
+
+local function raycastAtViewportPosition(position: Vector2): Model?
+    local camera = workspace.CurrentCamera
+
+    if not camera then
+        return nil
+    end
+
+    local ray = camera:ViewportPointToRay(position.X, position.Y)
+
+    local result = workspace:Raycast(
+        ray.Origin,
+        ray.Direction * MAX_RAY_DISTANCE,
+        RayParams
+    )
+
+    if not result then
+        return nil
+    end
+
+    return getTargetModel(result.Instance)
+end
+
+local function raycastAtScreenPosition(screenPosition: Vector2): Model?
+    return raycastAtViewportPosition(
+        getViewportPosition(screenPosition)
+    )
+end
+
+local function getCenterScreenPosition(): Vector2
+    local camera = workspace.CurrentCamera
+
+    if not camera then
+        return Vector2.zero
+    end
+
+    -- Gamepad targeting is camera-centered, so viewport coordinates are
+    -- used directly instead of applying the screen GUI inset correction.
+    local viewportSize = camera.ViewportSize
+
+    return viewportSize * 0.5
+end
+
+--// Input classification
+
+local function isGamepad(inputType: Enum.UserInputType): boolean
+    return inputType == Enum.UserInputType.Gamepad1
+        or inputType == Enum.UserInputType.Gamepad2
+        or inputType == Enum.UserInputType.Gamepad3
+        or inputType == Enum.UserInputType.Gamepad4
+        or inputType == Enum.UserInputType.Gamepad5
+        or inputType == Enum.UserInputType.Gamepad6
+        or inputType == Enum.UserInputType.Gamepad7
+        or inputType == Enum.UserInputType.Gamepad8
+end
+
+local function getSelectableModel(model: Model?): Model?
+    if not model then
+        return nil
+    end
+
+    if not model.Parent or not isTargetModel(model) then
+        return nil
+    end
+
+    if model:GetAttribute("Placing") then
+        return nil
+    end
+
+    return model
+end
+
+local function updateHoverAtPosition(position: Vector2): ()
+    local model = raycastAtViewportPosition(position)
+
+    setHoveredBomber(getSelectableModel(model))
+end
+
+local function selectAtPosition(position: Vector2): ()
+    local model = raycastAtViewportPosition(position)
+
+    setRange(getSelectableModel(model))
+end
+
+--// Device switching
+
 UserInputService.LastInputTypeChanged:Connect(function(inputType)
-	UsingGamepad =
-		inputType == Enum.UserInputType.Gamepad1
-		or inputType == Enum.UserInputType.Gamepad2
-		or inputType == Enum.UserInputType.Gamepad3
-		or inputType == Enum.UserInputType.Gamepad4
-		or inputType == Enum.UserInputType.Gamepad5
-		or inputType == Enum.UserInputType.Gamepad6
-		or inputType == Enum.UserInputType.Gamepad7
-		or inputType == Enum.UserInputType.Gamepad8
+    UsingGamepad = isGamepad(inputType)
 
-	if UsingGamepad then
-		return
-	end
+    if UsingGamepad then
+        return
+    end
 
-	if inputType == Enum.UserInputType.Touch then
-		setHoveredBomber(nil)
-	end
+    -- Touch devices have no persistent pointer location. Removing the
+    -- previous hover state avoids leaving a mouse highlight visible when
+    -- the player transitions to mobile interaction.
+    if inputType == Enum.UserInputType.Touch then
+        setHoveredBomber(nil)
+    end
 end)
 
--- Update the hover outline as the mouse moves
+--// Mouse movement
+
 UserInputService.InputChanged:Connect(function(input, gameProcessed)
-	if gameProcessed then
-		return
-	end
+    if gameProcessed or UsingGamepad then
+        return
+    end
 
-	if UsingGamepad then
-		return
-	end
+    if input.UserInputType ~= Enum.UserInputType.MouseMovement then
+        return
+    end
 
-	if input.UserInputType ~= Enum.UserInputType.MouseMovement then
-		return
-	end
+    local mousePosition = UserInputService:GetMouseLocation()
 
-	local model = raycastAtScreenPosition(
-		UserInputService:GetMouseLocation()
-	)
-
-	if model and model:GetAttribute("Placing") then
-		setHoveredBomber(nil)
-		return
-	end
-
-	setHoveredBomber(model)
+    updateHoverAtPosition(
+        getViewportPosition(mousePosition)
+    )
 end)
 
--- Select bombers with mouse click or the gamepad A button
+--// Mouse and gamepad selection
+
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if gameProcessed then
-		return
-	end
+    if gameProcessed then
+        return
+    end
 
-	if input.UserInputType == Enum.UserInputType.MouseButton1 then
-		local model = raycastAtScreenPosition(
-			UserInputService:GetMouseLocation()
-		)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        local mousePosition = UserInputService:GetMouseLocation()
 
-		if model and model:GetAttribute("Placing") then
-			return
-		end
+        selectAtPosition(
+            getViewportPosition(mousePosition)
+        )
 
-		setRange(model)
+        return
+    end
 
-		return
-	end
-
-	if input.KeyCode == Enum.KeyCode.ButtonA then
-		local model = raycastAtScreenPosition(
-			getCenterScreenPosition()
-		)
-
-		if model and model:GetAttribute("Placing") then
-			return
-		end
-
-		setRange(model)
-	end
+    if input.KeyCode == Enum.KeyCode.ButtonA then
+        selectAtPosition(getCenterScreenPosition())
+    end
 end)
 
--- Allow mobile players to tap a bomber to see its range
+--// Mobile selection
+
 UserInputService.TouchTap:Connect(function(touchPositions, gameProcessed)
-	if gameProcessed then
-		return
-	end
+    if gameProcessed then
+        return
+    end
 
-	local screenPosition = touchPositions[1]
+    local screenPosition = touchPositions[1]
 
-	if not screenPosition then
-		return
-	end
+    if not screenPosition then
+        return
+    end
 
-	local model = raycastAtScreenPosition(screenPosition)
-
-	if model and model:GetAttribute("Placing") then
-		return
-	end
-
-	setRange(model)
+    selectAtPosition(
+        getViewportPosition(screenPosition)
+    )
 end)
 
--- Limit gamepad hover checks to around 30 times per second
-local gamepadAccumulator = 0
+--// Centralized frame update
 
+-- Range animation and gamepad hover checks share one frame callback.
+-- This avoids creating a separate RenderStepped connection for every
+-- selected range and keeps frame-dependent work in one predictable place.
 RunService.RenderStepped:Connect(function(dt)
-	if not UsingGamepad then
-		return
-	end
+    for model, animation in ActiveRangeAnimations do
+        local marker = animation.Marker
 
-	gamepadAccumulator += dt
+        if not model.Parent or not marker.Parent then
+            stopRangeAnimation(model)
 
-	if gamepadAccumulator < 1 / 30 then
-		return
-	end
+            if model.Parent then
+                removeVisual(model)
+            end
 
-	gamepadAccumulator = 0
+            continue
+        end
 
-	local model = raycastAtScreenPosition(
-		getCenterScreenPosition()
-	)
+        -- Exponential-style interpolation is approximated using a clamped
+        -- delta-time factor. It produces smooth visual motion without
+        -- creating or managing a Tween object for every range marker.
+        local goal = if animation.ReachedOvershoot
+            then animation.TargetSize
+            else animation.OvershootSize
 
-	if model and model:GetAttribute("Placing") then
-		setHoveredBomber(nil)
-		return
-	end
+        marker.Size = marker.Size:Lerp(
+            goal,
+            math.clamp(dt * RANGE_ANIMATION_SPEED, 0, 1)
+        )
 
-	setHoveredBomber(model)
+        if animation.Decal then
+            animation.Decal.Rotation =
+                (animation.Decal.Rotation + RANGE_ROTATION_SPEED * dt) % 360
+        end
+
+        if not animation.ReachedOvershoot then
+            if (marker.Size - animation.OvershootSize).Magnitude
+                < RANGE_OVERSHOOT_THRESHOLD then
+
+                animation.ReachedOvershoot = true
+            end
+
+            continue
+        end
+
+        if (marker.Size - animation.TargetSize).Magnitude
+            < RANGE_SETTLE_THRESHOLD then
+
+            marker.Size = animation.TargetSize
+            stopRangeAnimation(model)
+        end
+    end
+
+    -- Gamepad targeting does not depend on mouse movement events.
+    -- Throttling its raycast frequency reduces unnecessary spatial queries
+    -- while preserving responsive camera-centered selection.
+    if not UsingGamepad then
+        return
+    end
+
+    GamepadAccumulator += dt
+
+    if GamepadAccumulator < GAMEPAD_UPDATE_RATE then
+        return
+    end
+
+    GamepadAccumulator %= GAMEPAD_UPDATE_RATE
+
+    updateHoverAtPosition(getCenterScreenPosition())
 end)
 
--- Set up bombers that already exist in the workspace
+--// Existing bomber initialization
+
+-- Existing tagged models must be initialized before listening for new ones.
+-- This ordering ensures already-loaded gameplay objects receive the same
+-- connections and visual setup as models created later.
 for _, bomber in CollectionService:GetTagged("Bombers") do
-	updateVisual(bomber)
+    updateVisual(bomber)
 end
 
 for _, bomber in CollectionService:GetTagged("Placing") do
-	updateVisual(bomber)
+    updateVisual(bomber)
 end
 
--- Also set up any bombers added later
-CollectionService:GetInstanceAddedSignal("Bombers"):Connect(updateVisual)
-CollectionService:GetInstanceAddedSignal("Placing"):Connect(updateVisual)
+--// Future bomber registration
+
+-- Both tags use the same initializer because their interaction lifecycle
+-- and visual resources are shared. The registry prevents duplicate setup
+-- when a model receives both tags.
+CollectionService:GetInstanceAddedSignal("Bombers"):Connect(onBomberAdded)
+CollectionService:GetInstanceAddedSignal("Placing"):Connect(onBomberAdded)
+
+--// Future bomber removal
+
+-- Tag removal is observed independently from instance destruction. This
+-- prevents stale registry entries when gameplay systems remove tags but
+-- retain the actual model in Workspace.
+CollectionService:GetInstanceRemovedSignal("Bombers"):Connect(onBomberRemoved)
+CollectionService:GetInstanceRemovedSignal("Placing"):Connect(onBomberRemoved)

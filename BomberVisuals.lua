@@ -1,3 +1,5 @@
+--made by danialfarooq
+
 -- Services used for bomber selection and visuals
 local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
